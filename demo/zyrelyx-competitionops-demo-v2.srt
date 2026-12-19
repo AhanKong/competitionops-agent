@@ -1,0 +1,63 @@
+1
+00:00:00,000 --> 00:00:11,000
+This is CompetitionOps Agent, a multi-agent system for running competitions without losing track of the details.
+
+2
+00:00:11,000 --> 00:00:22,000
+Three agents share one ledger: the Planner, the Executor, and the Auditor.
+
+3
+00:00:22,000 --> 00:00:33,000
+Act one: the plan. The Planner reads every competition, its deadline, and its probe quota.
+
+4
+00:00:33,000 --> 00:00:44,000
+Today the active quota is fourteen of fifteen, and each probe gets up to four attempts.
+
+5
+00:00:44,000 --> 00:00:55,000
+Act two: the probe. The Executor changes exactly one variable at a time, so every result has one cause.
+
+6
+00:00:55,000 --> 00:01:06,000
+Try to change ALPHA and BETA together, and the probe is rejected before anything is recorded.
+
+7
+00:01:06,000 --> 00:01:17,000
+Change ALPHA alone, and the outcome is recorded as keep, ready for the next step.
+
+8
+00:01:17,000 --> 00:01:28,000
+Act three: the sealed axis. A sealed competition is never scheduled, and its quota stays untouched.
+
+9
+00:01:28,000 --> 00:01:39,000
+Sealing an axis means we stop probing it and protect the result we already verified.
+
+10
+00:01:39,000 --> 00:01:50,000
+Act four: preflight. Before anything ships, the Auditor scans every candidate file.
+
+11
+00:01:50,000 --> 00:02:01,000
+It checks extensions, empty files, secret patterns, and placeholder markers across the whole set.
+
+12
+00:02:01,000 --> 00:02:12,000
+Here preflight fails: a fake secret key and a leftover marker are caught early, with at least two issues reported.
+
+13
+00:02:12,000 --> 00:02:23,000
+Act five: the fix. Remove the secret, finish the placeholder, and run preflight again.
+
+14
+00:02:23,000 --> 00:02:34,000
+Now preflight passes clean, and the Auditor writes the verified result to the audit ledger.
+
+15
+00:02:34,000 --> 00:02:46,000
+Planner, Executor, and Auditor all leave a trace, so every decision can be reviewed later.
+
+16
+00:02:46,000 --> 00:02:57,000
+Plan, probe, seal the axis, catch the failure early, fix it, and ship on a verified pass.
