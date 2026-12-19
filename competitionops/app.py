@@ -1,17 +1,11 @@
 """CompetitionOps Agent: Planner / Executor / Auditor.
 
-A small, dependency-free multi-agent system for competition operations.
-
-- Planner: builds a daily plan that respects each competition's probe
-  quota and never schedules work for a sealed competition.
-- Executor: records probes, enforcing that each probe changes exactly
-  one variable, with an outcome of "keep" or "sealed".
-- Auditor: runs a preflight scan over candidate files (extension,
-  empty files, secret patterns and placeholder markers) and keeps an
-  append-only audit ledger.
-
-State lives in SQLite (four tables: competitions, probes, submissions,
-audit). The HTTP API is served with the standard library only:
+Dependency-free multi-agent system for competition operations.
+Planner builds a daily plan respecting probe quota and sealed status;
+Executor records single-variable probes (keep/sealed); Auditor runs a
+preflight scan (extension, empty file, secret patterns, placeholders)
+and keeps an append-only audit ledger in SQLite (competitions, probes,
+submissions, audit).
 
     GET  /              dashboard (seeded demo data)
     GET  /api/plan      Planner daily plan
@@ -19,8 +13,8 @@ audit). The HTTP API is served with the standard library only:
     POST /api/preflight Auditor preflight scan
     POST /api/probe     Executor probe recording
 
-Honest scope: no LLM is connected, there is no authentication, and the
-demo data is seeded. Run with: python3 -m competitionops.app
+Honest scope: no LLM connected, no authentication, seeded demo data.
+Run: python3 -m competitionops.app  (HOST/PORT, default port 8765)
 """
 
 from __future__ import annotations
@@ -33,6 +27,9 @@ import sqlite3
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# Each planned probe may be attempted up to this many times.
+ATTEMPT_MULT = 4
 
 ALLOWED_EXTENSIONS = {
     ".py", ".md", ".txt", ".json", ".js", ".html", ".css",
@@ -48,7 +45,6 @@ SECRET_PATTERNS = [
     ("generic-secret", re.compile(
         r"(?i)(api[_-]?key|secret|password|passwd|token)\s*[:=]\s*['\"][^'\"]{8,}['\"]")),
 ]
-
 PLACEHOLDER_PATTERNS = [
     ("todo", re.compile(r"\bTODO\b")),
     ("fixme", re.compile(r"\bFIXME\b")),
@@ -59,9 +55,11 @@ PLACEHOLDER_PATTERNS = [
     ("changeme", re.compile(r"(?i)change[_-]?me")),
 ]
 
+# Active quotas sum to 14; including the sealed contest the gross
+# quota is 15, but a sealed competition is never scheduled.
 SEED_COMPETITIONS = [
-    ("demo-hackathon", "Demo Hackathon", "Devpost", "2026-12-31", 3, "active"),
-    ("demo-challenge", "Demo Challenge", "Devpost", "2027-01-15", 2, "active"),
+    ("demo-hackathon", "Demo Hackathon", "Devpost", "2026-12-31", 8, "active"),
+    ("demo-challenge", "Demo Challenge", "Devpost", "2027-01-15", 6, "active"),
     ("sealed-contest", "Sealed Contest", "Devpost", "2026-12-20", 1, "sealed"),
 ]
 
@@ -71,74 +69,57 @@ def _now() -> str:
 
 
 class Ledger:
-    """SQLite ledger with competitions/probes/submissions/audit tables."""
+    """SQLite ledger: competitions / probes / submissions / audit."""
 
     def __init__(self, db_path: str | Path = ":memory:"):
-        self.db_path = str(db_path)
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self._create_tables()
-        self.seed_demo()
-
-    def _create_tables(self) -> None:
         self.conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS competitions (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
+                id TEXT PRIMARY KEY, name TEXT NOT NULL,
                 platform TEXT NOT NULL DEFAULT '',
                 deadline TEXT NOT NULL DEFAULT '',
                 quota INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'active'
-            );
+                status TEXT NOT NULL DEFAULT 'active');
             CREATE TABLE IF NOT EXISTS probes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 competition_id TEXT NOT NULL REFERENCES competitions(id),
-                variable TEXT NOT NULL,
-                value TEXT NOT NULL,
+                variable TEXT NOT NULL, value TEXT NOT NULL,
                 outcome TEXT NOT NULL CHECK (outcome IN ('keep', 'sealed')),
-                created_at TEXT NOT NULL
-            );
+                created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS submissions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 competition_id TEXT NOT NULL REFERENCES competitions(id),
-                title TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'draft',
-                created_at TEXT NOT NULL
-            );
+                title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
+                created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                actor TEXT NOT NULL,
-                action TEXT NOT NULL,
+                actor TEXT NOT NULL, action TEXT NOT NULL,
                 details TEXT NOT NULL DEFAULT '{}',
-                created_at TEXT NOT NULL
-            );
-            """
-        )
+                created_at TEXT NOT NULL);
+            """)
         self.conn.commit()
+        self.seed_demo()
 
     def seed_demo(self) -> None:
-        count = self.conn.execute("SELECT COUNT(*) FROM competitions").fetchone()[0]
-        if count:
+        if self.conn.execute("SELECT COUNT(*) FROM competitions").fetchone()[0]:
             return
         self.conn.executemany(
-            "INSERT INTO competitions (id, name, platform, deadline, quota, status)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            SEED_COMPETITIONS,
-        )
+            "INSERT INTO competitions VALUES (?, ?, ?, ?, ?, ?)",
+            SEED_COMPETITIONS)
         self.conn.execute(
             "INSERT INTO submissions (competition_id, title, status, created_at)"
             " VALUES (?, ?, ?, ?)",
-            ("demo-hackathon", "CompetitionOps Agent", "draft", _now()),
-        )
+            ("demo-hackathon", "CompetitionOps Agent", "draft", _now()))
         self.conn.commit()
         self.log("system", "seed_demo", {"competitions": len(SEED_COMPETITIONS)})
 
     def log(self, actor: str, action: str, details: dict | None = None) -> None:
         self.conn.execute(
-            "INSERT INTO audit (actor, action, details, created_at) VALUES (?, ?, ?, ?)",
-            (actor, action, json.dumps(details or {}), _now()),
-        )
+            "INSERT INTO audit (actor, action, details, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (actor, action, json.dumps(details or {}), _now()))
         self.conn.commit()
 
     def competitions(self) -> list[dict]:
@@ -148,7 +129,8 @@ class Ledger:
 
     def get_competition(self, competition_id: str) -> dict | None:
         row = self.conn.execute(
-            "SELECT * FROM competitions WHERE id = ?", (competition_id,)).fetchone()
+            "SELECT * FROM competitions WHERE id = ?",
+            (competition_id,)).fetchone()
         return dict(row) if row else None
 
     def probe_count(self, competition_id: str) -> int:
@@ -174,7 +156,7 @@ class Ledger:
 
 
 class Planner:
-    """Builds the daily plan, respecting quota and sealed status."""
+    """Daily plan respecting quota; sealed competitions get none."""
 
     def __init__(self, ledger: Ledger):
         self.ledger = ledger
@@ -194,37 +176,35 @@ class Planner:
             else:
                 action = "quota exhausted: review kept probes"
             items.append({
-                "competition_id": comp["id"],
-                "name": comp["name"],
-                "platform": comp["platform"],
-                "deadline": comp["deadline"],
-                "status": comp["status"],
-                "sealed": sealed,
-                "quota": quota,
-                "used": used,
-                "remaining": remaining,
-                "action": action,
+                "competition_id": comp["id"], "name": comp["name"],
+                "platform": comp["platform"], "deadline": comp["deadline"],
+                "status": comp["status"], "sealed": sealed,
+                "quota": quota, "gross_quota": int(comp["quota"]),
+                "used": used, "remaining": remaining,
+                "attempts": remaining * ATTEMPT_MULT, "action": action,
             })
         plan = {
-            "date": on.isoformat(),
-            "items": items,
+            "date": on.isoformat(), "items": items,
             "total_quota": sum(i["quota"] for i in items),
+            "gross_quota": sum(i["gross_quota"] for i in items),
             "total_remaining": sum(i["remaining"] for i in items),
+            "attempt_mult": ATTEMPT_MULT,
+            "total_attempts": sum(i["attempts"] for i in items),
         }
         self.ledger.log("planner", "daily_plan",
-                        {"date": plan["date"], "total_remaining": plan["total_remaining"]})
+                        {"date": plan["date"],
+                         "total_remaining": plan["total_remaining"]})
         return plan
 
 
 class Executor:
-    """Records probes; each probe must change exactly one variable."""
+    """Records probes; each probe changes exactly one variable."""
 
     def __init__(self, ledger: Ledger):
         self.ledger = ledger
 
     def record_probe(self, competition_id: str, variable=None, value=None,
                      outcome: str = "keep", changes: dict | None = None) -> dict:
-        # Normalise the single-variable change from either calling style.
         if changes is not None:
             if not isinstance(changes, dict) or len(changes) != 1:
                 raise ValueError("a probe must change exactly one variable")
@@ -232,14 +212,14 @@ class Executor:
         if isinstance(variable, (list, tuple, dict)):
             if len(variable) != 1:
                 raise ValueError("a probe must change exactly one variable")
-            variable = next(iter(variable)) if isinstance(variable, dict) else variable[0]
+            variable = (next(iter(variable)) if isinstance(variable, dict)
+                        else variable[0])
         if not variable or not isinstance(variable, str):
             raise ValueError("a probe must name exactly one variable")
         if value is None:
             raise ValueError("a probe must give the new value for its variable")
         if outcome not in ("keep", "sealed"):
             raise ValueError("outcome must be 'keep' or 'sealed'")
-
         comp = self.ledger.get_competition(competition_id)
         if comp is None:
             raise ValueError("unknown competition: %s" % competition_id)
@@ -247,26 +227,19 @@ class Executor:
             raise ValueError("competition is sealed: %s" % competition_id)
         if self.ledger.probe_count(competition_id) >= int(comp["quota"]):
             raise ValueError("probe quota exhausted for %s" % competition_id)
-
         cur = self.ledger.conn.execute(
-            "INSERT INTO probes (competition_id, variable, value, outcome, created_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (competition_id, variable, str(value), outcome, _now()),
-        )
+            "INSERT INTO probes (competition_id, variable, value, outcome,"
+            " created_at) VALUES (?, ?, ?, ?, ?)",
+            (competition_id, variable, str(value), outcome, _now()))
         self.ledger.conn.commit()
-        probe = {
-            "id": cur.lastrowid,
-            "competition_id": competition_id,
-            "variable": variable,
-            "value": str(value),
-            "outcome": outcome,
-        }
+        probe = {"id": cur.lastrowid, "competition_id": competition_id,
+                 "variable": variable, "value": str(value), "outcome": outcome}
         self.ledger.log("executor", "record_probe", probe)
         return probe
 
 
 class Auditor:
-    """Preflight scan over candidate files plus the audit ledger."""
+    """Preflight scan over all candidate files, plus the audit ledger."""
 
     def __init__(self, ledger: Ledger):
         self.ledger = ledger
@@ -285,11 +258,11 @@ class Auditor:
             if content is None:
                 content = item.get("text") or ""
             content = str(content)
-            base = Path(name).name
-            suffix = Path(name).suffix.lower()
+            base, suffix = Path(name).name, Path(name).suffix.lower()
             if base not in ALLOWED_BASENAMES and suffix not in ALLOWED_EXTENSIONS:
                 issues.append({"file": name, "rule": "extension",
-                               "detail": "disallowed extension: %s" % (suffix or "(none)")})
+                               "detail": "disallowed extension: %s"
+                                         % (suffix or "(none)")})
             if not content.strip():
                 issues.append({"file": name, "rule": "empty",
                                "detail": "file is empty"})
@@ -336,23 +309,23 @@ class CompetitionOps:
 
 def make_handler(app: CompetitionOps):
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, status: int, body: bytes, content_type: str) -> None:
+        def _send(self, status, body, content_type):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def _json(self, status: int, payload: dict) -> None:
+        def _json(self, status, payload):
             self._send(status, json.dumps(payload).encode(),
                        "application/json; charset=utf-8")
 
-        def _read_json(self) -> dict:
+        def _read_json(self):
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) if length else b"{}"
             return json.loads(raw.decode() or "{}")
 
-        def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+        def do_GET(self):  # noqa: N802 - stdlib handler API
             path = self.path.split("?", 1)[0]
             if path == "/api/plan":
                 self._json(200, app.daily_plan())
@@ -374,7 +347,7 @@ def make_handler(app: CompetitionOps):
             else:
                 self._json(404, {"error": "not found: %s" % path})
 
-        def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        def do_POST(self):  # noqa: N802 - stdlib handler API
             path = self.path.split("?", 1)[0]
             try:
                 payload = self._read_json()
@@ -382,19 +355,19 @@ def make_handler(app: CompetitionOps):
                     self._json(200, app.preflight(payload))
                 elif path == "/api/probe":
                     probe = app.record_probe(
-                        payload.get("competition_id") or payload.get("competition"),
+                        payload.get("competition_id")
+                        or payload.get("competition"),
                         variable=payload.get("variable"),
                         value=payload.get("value"),
                         outcome=payload.get("outcome", "keep"),
-                        changes=payload.get("changes"),
-                    )
+                        changes=payload.get("changes"))
                     self._json(201, {"probe": probe})
                 else:
                     self._json(404, {"error": "not found: %s" % path})
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 self._json(400, {"error": str(exc)})
 
-        def log_message(self, *args) -> None:
+        def log_message(self, *args):
             pass
 
     return Handler
